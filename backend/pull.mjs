@@ -23,6 +23,12 @@
 //     82156) — no shelter feed, no API key, the shelter never sends us
 //     anything. Intake dates in that file are preserved from the Nov 11,
 //     2026 pull where known; new animals carry no intake date.
+//  4b. Merges LA City (LA Animal Services) animals from backend/laas.json.
+//     That file is refreshed daily by backend/pull-laas.mjs from the six
+//     City of Los Angeles shelters' PUBLIC Adopt-a-Pet listings (shelters
+//     71905-71910) — same pattern as Apple Valley, no API key. Intake
+//     dates are never published on Adopt-a-Pet, so LAAS animals carry no
+//     intake date.
 //  5. Writes the feed JSON. If validation fails the previous good feed is
 //     left untouched and the run exits non-zero.
 //
@@ -58,6 +64,7 @@ for (let i = 0; i < _argv.length; i++) {
 const OUT = path.resolve(ROOT, args.out || "data/animals.json");
 const CACHE_PATH = path.resolve(ROOT, args.cache || "backend/cache.json");
 const AV_PATH = path.resolve(ROOT, args["apple-valley"] || "backend/apple-valley.json");
+const LAAS_PATH = path.resolve(ROOT, args["laas"] || "backend/laas.json");
 const TODAY = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
 const TODAY_ISO = TODAY.toISOString().slice(0, 10); // UTC date of the LA-local day is close enough for a feed label; days-waiting uses LA midnight below
 const LA_MIDNIGHT = new Date(`${TODAY.getFullYear()}-${String(TODAY.getMonth() + 1).padStart(2, "0")}-${String(TODAY.getDate()).padStart(2, "0")}T12:00:00`);
@@ -280,7 +287,22 @@ async function main() {
       return { ...a, d, wl: d != null ? `${d} days waiting` : "Intake date not listed" };
     });
   }
-  const allAnimals = [...animals, ...av].sort((x, y) => {
+  // 4b. LA City (LAAS): refreshed daily by backend/pull-laas.mjs from
+  //     the six City of Los Angeles shelters' public Adopt-a-Pet
+  //     listings (see LAAS puller). Recompute waiting days from stored
+  //     intake dates (LAAS animals have none — same as Apple Valley).
+  let laas = [], laasAsOf = null, laasNote = "";
+  if (existsSync(LAAS_PATH)) {
+    const laasDoc = JSON.parse(readFileSync(LAAS_PATH, "utf8"));
+    laas = laasDoc.animals || [];
+    laasAsOf = laasDoc.asOf || null;
+    laasNote = laasDoc.note || "";
+    laas = laas.map((a) => {
+      const d = daysBetween(a.in);
+      return { ...a, d, wl: d != null ? `${d} days waiting` : "Intake date not listed" };
+    });
+  }
+  const allAnimals = [...animals, ...av, ...laas].sort((x, y) => {
     const xi = x.in ? Date.parse(x.in) : NaN, yi = y.in ? Date.parse(y.in) : NaN;
     if (!isNaN(xi) && !isNaN(yi) && xi !== yi) return xi - yi;
     if (!isNaN(xi) && isNaN(yi)) return -1;
@@ -294,11 +316,12 @@ async function main() {
     version: 1,
     generatedAt: new Date().toISOString(),
     generatedDate: TODAY.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }),
-    source: "LA County DACC public API (live) + Apple Valley Adopt-a-Pet public listings (daily)",
+    source: "LA County DACC public API (live) + Apple Valley Adopt-a-Pet public listings (daily) + LA City (LAAS) Adopt-a-Pet public listings (daily)",
     counts: {
       total: allAnimals.length,
       laCounty: animals.length,
       appleValley: av.length,
+      laas: laas.length,
       withIntakeDate: allAnimals.filter((a) => a.in).length,
       withEnergy: allAnimals.filter((a) => a.en).length,
       withDogSocial: allAnimals.filter((a) => a.so).length,
@@ -307,6 +330,8 @@ async function main() {
     },
     appleValleyAsOf: avAsOf,
     appleValleyNote: avNote,
+    laasAsOf,
+    laasNote,
     newIds, droppedIds,
     animals: allAnimals,
   };
@@ -326,7 +351,7 @@ async function main() {
   writeFileSync(OUT + ".new", JSON.stringify(feed, null, 1));
   renameSync(OUT + ".new", OUT);
   writeFileSync(CACHE_PATH, JSON.stringify(cache, null, 1));
-  log(`FEED WRITTEN ${OUT}: ${feed.counts.total} animals (${feed.counts.laCounty} LA County + ${feed.counts.appleValley} Apple Valley), ${feed.counts.newSinceLastFeed} new, ${feed.counts.droppedSinceLastFeed} dropped, ${feed.counts.withIntakeDate} with intake dates, ${feed.counts.withEnergy} with Energy, ${feed.counts.withDogSocial} with Dog Social. ${((Date.now() - started) / 1000).toFixed(0)}s, ${retries403} list 403s.`);
+  log(`FEED WRITTEN ${OUT}: ${feed.counts.total} animals (${feed.counts.laCounty} LA County + ${feed.counts.appleValley} Apple Valley + ${feed.counts.laas} LA City), ${feed.counts.newSinceLastFeed} new, ${feed.counts.droppedSinceLastFeed} dropped, ${feed.counts.withIntakeDate} with intake dates, ${feed.counts.withEnergy} with Energy, ${feed.counts.withDogSocial} with Dog Social. ${((Date.now() - started) / 1000).toFixed(0)}s, ${retries403} list 403s.`);
 }
 
 main().catch((e) => { console.error("PULL FAILED:", e.message); process.exit(1); });

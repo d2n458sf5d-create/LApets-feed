@@ -3,8 +3,9 @@
 //
 // What it does:
 //  1. Fetches the PUBLIC Adopt-a-Pet shelter page for Apple Valley Animal
-//     Services (shelter 82156), paginated, 12 pets per page, with a browser
-//     user-agent. No API key, no login, no credential of any kind, and the
+//     Services (shelter 82156), paginated, 9 shelter pets per page (each
+//     page also shows ~3 "nearby" pets from other organisations), with a
+//     browser user-agent. No API key, no login, no credential of any kind, and the
 //     shelter is never asked for anything: the shelter does not send us a
 //     list or a feed, we read the same public listings anyone can open.
 //  2. For each pet it keeps the record already in apple-valley.json
@@ -70,7 +71,15 @@ function stripTags(s) {
 async function fetchText(url, attempts = 3) {
   for (let i = 1; i <= attempts; i++) {
     try {
-      const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" } });
+      // 30s timeout: a hung connection must fail fast instead of
+      // blocking on undici's ~5min default (one hung detail fetch
+      // stalled the Dec 5 first LAAS run for 5 minutes).
+      // Connection: close — undici's keep-alive pool goes stale after
+      // hundreds of fetches and then hangs every request (Dec 5: the
+      // LAAS run stalled for 15 min per pet while curl on the same
+      // URLs returned in ~1s). A fresh connection per request is
+      // slower but reliable; the daily run is not latency-sensitive.
+      const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", Connection: "close" }, signal: AbortSignal.timeout(30000) });
       if (r.ok) return await r.text();
       log(`fetch ${url} attempt ${i}: HTTP ${r.status}`);
     } catch (e) {
@@ -81,7 +90,13 @@ async function fetchText(url, attempts = 3) {
   throw new Error(`could not fetch ${url} after ${attempts} attempts`);
 }
 
-// One shelter-list page -> [{ apId, url, name, breed, sex, ageGroup }]
+// One shelter-list page -> [{ apId, url, name, breed, sex, ageShort }]
+// Current Adopt-a-Pet markup (verified Dec 5, 2026): cards render as a
+// text sequence [badge] | NAME | BREED | Sex, Age | City, CA. The old
+// regexes (name">, breed">, <p class="truncate">) no longer match —
+// keep this parser in sync with backend/pull-laas.mjs, which uses the
+// identical function. Sex/age may be absent (a pet with no published age
+// renders an empty age span); name/breed are required.
 function parseShelterPage(html) {
   const out = [];
   const blocks = html.split("pet-card--component");
@@ -89,41 +104,53 @@ function parseShelterPage(html) {
     const href = (b.match(/data-testid="pet-card-link"[^>]*href="(https:\/\/www\.adoptapet\.com\/pet\/(\d+)-[^"]+)"/) || [])[1];
     const apId = (b.match(/data-testid="pet-card-link"[^>]*href="https:\/\/www\.adoptapet\.com\/pet\/(\d+)-/) || [])[1];
     if (!href || !apId) continue;
-    const name = (b.match(/name">([^<]+)<\/p>/) || [])[1];
-    const breed = (b.match(/breed">([^<]+)<\/p>/) || [])[1];
-    // "<p class=\"truncate\">Female<span ...>, adult</span></p>"
-    const sexAge = b.match(/<p class="truncate">\s*(Male|Female)\s*<span[^>]*>,\s*(adult|kitten|puppy|senior)/i);
+    const name = (b.match(/font-secondary! line-clamp-1[^>]*>([^<]+)</) || [])[1];
+    const breed = (b.match(/class="font-bold truncate[^>]*>([^<]+)</) || [])[1];
+    const sexAge = b.match(/<p class="truncate">\s*(Male|Female)\s*(?:<span[^>]*>(?:,\s*([^<]*))?<\/span>)?<\/p>/);
     out.push({
       apId,
       url: href.replace(/\\$/, ""),
       name: name ? stripTags(name) : null,
       breed: breed ? stripTags(breed) : null,
       sex: sexAge ? sexAge[1] : null,
-      ageGroup: sexAge ? sexAge[2].toLowerCase() : null,
+      ageShort: sexAge && sexAge[2] ? sexAge[2].trim() : null,
     });
   }
   return out;
+}
+
+// "1 - 9 of 111 pets available" — HTML comments sit between the tokens.
+function parsePageTotal(html) {
+  const m = html.replace(/<!-- -->/g, "").match(/(\d+)\s*-\s*(\d+)\s*of\s*(\d+)\s*pets available/);
+  return m ? { from: Number(m[1]), to: Number(m[2]), total: Number(m[3]) } : null;
 }
 
 // One pet detail page -> { species, photo, color, size, weightLbs, petId }
 // Only what the shelter publishes on that page. No story-text parsing:
 // the "~2 yrs old / 49 pounds" notes in the story are free text and are
 // NOT used for age or weight.
+// Species: dogs/cats carry a `species` JSON field; other animals (rabbits,
+// guinea pigs, birds, reptiles) do not — for those, the "My basic info"
+// block starts with "Species X" instead of "Breed X", and that value is
+// used as the species (and as the breed, matching the card).
 function parseDetailPage(html) {
-  const species = (html.match(/\\"species\\":\\"(dog|cat|other)\\"/) || [])[1] || null;
+  const speciesJson = (html.match(/\\"species\\":\\"(dog|cat|other)\\"/) || [])[1] || null;
   const photo = (html.match(/<meta property="og:image" content="([^"]+)"/) || [])[1] || null;
   const text = stripTags(html);
   const info = (text.match(/My basic info (.*?) My story/) || [])[1] || "";
   const field = (label) => {
     // "Breed X Age Y Sex Z Color C Size S Weight W Pet ID N" (cats have
     // "Hair Length" instead of Size/Weight; some fields are "Not listed").
+    // Non-dog/cat animals start with "Species X" instead of "Breed X".
     // "My details" / "My health" can follow Pet ID on some pages, so they
     // are terminators too — otherwise Pet ID swallows the rest of the block.
-    const labels = ["Breed", "Age", "Sex", "Color", "Size", "Weight", "Hair Length", "Pet ID", "My details", "My health"];
+    const labels = ["Breed", "Species", "Age", "Sex", "Color", "Size", "Weight", "Hair Length", "Pet ID", "My details", "My health"];
     const re = new RegExp(label + "\\s+(.*?)(?=\\s+(?:" + labels.join("|") + ")\\s+|$)");
     const m = info.match(re);
     return m ? m[1].trim() : null;
   };
+  const speciesField = field("Species");
+  const species = speciesJson || (speciesField ? speciesField.toLowerCase() : null);
   const sizeRaw = field("Size");
   const weightRaw = field("Weight");
   const weightLbs = weightRaw && /^\d+/.test(weightRaw) ? Number(weightRaw.match(/^(\d+)/)[1]) : null;
@@ -136,7 +163,7 @@ function parseDetailPage(html) {
     org,
     species,
     photo: photo && photo.includes("pet-uploads.adoptapet.com") ? photo.split("&")[0] : photo || null,
-    breed: field("Breed"),
+    breed: field("Breed") || speciesField || null,
     ageWord: field("Age"),
     sex: field("Sex"),
     color: field("Color") && field("Color") !== "Not listed" ? field("Color") : null,
@@ -146,12 +173,63 @@ function parseDetailPage(html) {
   };
 }
 
-function ageGroupToRecord(ageWord) {
-  const w = (ageWord || "").toLowerCase();
-  if (w === "kitten" || w === "puppy") return { ag: "baby", al: ageWord };
-  if (w === "adult") return { ag: "adult", al: "Adult" };
-  if (w === "senior") return { ag: "senior", al: "Senior" };
-  return { ag: "unknown", al: "Age not listed" };
+// Fetch + parse one detail page. Adopt-a-Pet sometimes serves a bare app
+// shell with no pet data (the render payload never arrives) — that is a
+// transient failure, not a pet with no data, so retry a couple of times
+// with backoff before giving up. Returns the parsed detail, or null if
+// the page never rendered (the caller skips the pet this run).
+// Same function as backend/pull-laas.mjs — keep them in sync.
+async function fetchDetailPage(url) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const d = parseDetailPage(await fetchText(url));
+    if (d.species || d.org) return d;
+    log(`detail ${url} attempt ${attempt}: empty server render, retrying…`);
+    await sleep(attempt === 1 ? 5000 : 15000);
+  }
+  return null;
+}
+
+function parseAgeMonths(s) {
+  const t = (s || "").toLowerCase();
+  const y = t.match(/(\d+)\s*(?:years?|yrs?|y)\b/);
+  const m = t.match(/(\d+)\s*(?:months?|mos?|mo)\b/);
+  if (!y && !m) return null;
+  return (y ? Number(y[1]) * 12 : 0) + (m ? Number(m[1]) : 0);
+}
+function ageGroupFromMonths(months) {
+  if (months == null) return "unknown";
+  if (months < 6) return "baby";
+  if (months < 24) return "young";
+  if (months < 84) return "adult";
+  return "senior";
+}
+function ageGroupFromWord(w) {
+  const t = (w || "").toLowerCase();
+  if (t === "baby" || t === "kitten" || t === "puppy") return "baby";
+  if (t === "young") return "young";
+  if (t === "adult") return "adult";
+  if (t === "senior") return "senior";
+  return null;
+}
+function ageLabelFromMonths(months) {
+  if (months == null) return "Age not listed";
+  if (months < 12) return months + " mo old";
+  const y = Math.floor(months / 12), m = months % 12;
+  return m ? `${y} yr ${m} mo old` : `${y} yr old`;
+}
+// Detail-page "Age" field: a group word ("Adult") or an exact age plus
+// group word ("2 years old, Young"). Returns { al, ag } in feed format.
+// Same function as backend/pull-laas.mjs — keep them in sync.
+function parseDetailAge(ageWord) {
+  const raw = (ageWord || "").trim();
+  if (!raw) return { ag: "unknown", al: "Age not listed" };
+  const parts = raw.split(",").map((x) => x.trim());
+  const months = parseAgeMonths(parts[0]);
+  const wordGroup = parts.length > 1 ? ageGroupFromWord(parts[parts.length - 1]) : null;
+  const singleGroup = ageGroupFromWord(parts[0]);
+  if (months != null) return { al: ageLabelFromMonths(months), ag: wordGroup || ageGroupFromMonths(months) };
+  if (singleGroup) return { ag: singleGroup, al: parts[0].charAt(0).toUpperCase() + parts[0].slice(1) };
+  return { ag: "unknown", al: raw };
 }
 function sizeToRecord(sizeRaw, weightLbs) {
   const s = (sizeRaw || "").toLowerCase();
@@ -168,18 +246,27 @@ async function main() {
   const oldDoc = existsSync(OUT) ? JSON.parse(readFileSync(OUT, "utf8")) : { animals: [] };
   const oldById = new Map((oldDoc.animals || []).map((a) => [a.i, a]));
 
-  // 1. Shelter list pages, newest first, 12 per page.
+  // 1. Shelter list pages: 9 shelter pets per page (each page also shows
+  //    ~3 "nearby" pets from other organisations). The page-1 range text
+  //    ("1 - 9 of N pets available") gives the true total.
   const seen = new Map(); // apId -> card
-  let page = 1, lastPageCount = 12; // start at 12 so the first page is fetched; the loop stops after a short (< 12) page
-  while (page <= MAX_PAGES && lastPageCount === 12) {
+  let page = 1, pagesNeeded = MAX_PAGES, total = null;
+  while (page <= pagesNeeded) {
     const html = await fetchText(`${SHELTER_URL}?page=${page}`);
     const cards = parseShelterPage(html);
-    if (page === 1 && cards.length === 0) throw new Error("shelter page 1 returned no pet cards — refusing to overwrite the last good file");
-    for (const c of cards) if (!seen.has(c.apId)) seen.set(c.apId, c);
-    log(`shelter page ${page}: ${cards.length} cards, ${seen.size} unique so far`);
-    lastPageCount = cards.length;
+    if (page === 1) {
+      if (cards.length === 0) throw new Error("shelter page 1 returned no pet cards — refusing to overwrite the last good file");
+      const t = parsePageTotal(html);
+      total = t ? t.total : null;
+      if (total) pagesNeeded = Math.min(MAX_PAGES, Math.max(1, Math.ceil(total / 9)));
+      log(`Apple Valley: ${total != null ? total : "?"} pets listed, ~${pagesNeeded} pages`);
+    }
+    let newOnPage = 0;
+    for (const c of cards) if (!seen.has(c.apId)) { seen.set(c.apId, c); newOnPage++; }
+    log(`shelter page ${page}: ${cards.length} cards (${newOnPage} new), ${seen.size} unique so far`);
+    if (newOnPage === 0) break; // exhausted (nearby pets repeat across pages)
     page++;
-    if (lastPageCount === 12) await sleep(PAGE_SLEEP_MS);
+    if (page <= pagesNeeded) await sleep(PAGE_SLEEP_MS);
   }
   const cards = [...seen.values()];
   log(`list done: ${cards.length} Apple Valley pets on the public shelter page`);
@@ -197,7 +284,7 @@ async function main() {
     }
     let d = null;
     try {
-      d = parseDetailPage(await fetchText(c.url));
+      d = await fetchDetailPage(c.url);
     } catch (e) {
       detailFail++;
       log(`detail ${id} failed: ${e.message} — skipping this pet this run (it will be picked up next run, never invented)`);
@@ -205,12 +292,19 @@ async function main() {
       continue;
     }
     await sleep(DETAIL_SLEEP_MS);
+    // fetchDetailPage returns null only after retrying empty renders,
+    // so a null here means the page never rendered pet data this run.
+    if (!d) {
+      detailFail++;
+      log(`detail ${id} returned no pet data (empty server render) — skipping this pet this run`);
+      continue;
+    }
     if (d.org && d.org !== "Apple Valley Animal Services") {
       skippedOther++;
       log(`skip ${id} (${c.name || "?"}) — listed by ${d.org}, not Apple Valley Animal Services`);
       continue;
     }
-    const { ag, al } = ageGroupToRecord(d.ageWord || (c.ageGroup ? c.ageGroup.charAt(0).toUpperCase() + c.ageGroup.slice(1) : null));
+    const { ag, al } = parseDetailAge(d.ageWord || c.ageShort);
     const { sg, sl } = sizeToRecord(d.sizeRaw, d.weightLbs);
     const t = d.species === "cat" ? "cat" : d.species === "dog" ? "dog" : "other";
     fresh.push({
